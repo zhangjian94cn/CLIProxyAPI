@@ -276,7 +276,15 @@ func mapAnthropicStopReasonToOpenAI(anthropicReason string) string {
 //
 // Returns:
 //   - []byte: An OpenAI-compatible JSON response containing all message content and metadata
-func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+func ConvertClaudeResponseToOpenAINonStream(_ context.Context, modelName string, originalRequestRawJSON, requestRawJSON, rawJSON []byte, _ *any) []byte {
+	trimmed := bytes.TrimSpace(rawJSON)
+	if len(trimmed) > 0 && !bytes.HasPrefix(trimmed, dataTag) && gjson.ValidBytes(trimmed) {
+		root := gjson.ParseBytes(trimmed)
+		if root.Get("type").String() == "message" {
+			return convertClaudeMessageJSONToOpenAINonStream(modelName, trimmed)
+		}
+	}
+
 	chunks := make([][]byte, 0)
 
 	lines := bytes.Split(rawJSON, []byte("\n"))
@@ -432,6 +440,85 @@ func ConvertClaudeResponseToOpenAINonStream(_ context.Context, _ string, origina
 		}
 	} else {
 		out, _ = sjson.SetBytes(out, "choices.0.finish_reason", mapAnthropicStopReasonToOpenAI(stopReason))
+	}
+
+	return out
+}
+
+func convertClaudeMessageJSONToOpenAINonStream(modelName string, rawJSON []byte) []byte {
+	root := gjson.ParseBytes(rawJSON)
+
+	out := []byte(`{"id":"","object":"chat.completion","created":0,"model":"","choices":[{"index":0,"message":{"role":"assistant","content":""},"finish_reason":"stop"}],"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}`)
+
+	responseID := root.Get("id").String()
+	if responseID != "" {
+		out, _ = sjson.SetBytes(out, "id", responseID)
+	}
+	out, _ = sjson.SetBytes(out, "created", time.Now().Unix())
+
+	upstreamModel := root.Get("model").String()
+	if upstreamModel != "" {
+		out, _ = sjson.SetBytes(out, "model", upstreamModel)
+	} else if modelName != "" {
+		out, _ = sjson.SetBytes(out, "model", modelName)
+	}
+
+	var (
+		contentParts   []string
+		reasoningParts []string
+		toolCallsCount int
+	)
+
+	if content := root.Get("content"); content.Exists() && content.IsArray() {
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch block.Get("type").String() {
+			case "text":
+				if text := block.Get("text").String(); text != "" {
+					contentParts = append(contentParts, text)
+				}
+			case "thinking":
+				if thinking := block.Get("thinking").String(); thinking != "" {
+					reasoningParts = append(reasoningParts, thinking)
+				}
+			case "tool_use":
+				idPath := fmt.Sprintf("choices.0.message.tool_calls.%d.id", toolCallsCount)
+				typePath := fmt.Sprintf("choices.0.message.tool_calls.%d.type", toolCallsCount)
+				namePath := fmt.Sprintf("choices.0.message.tool_calls.%d.function.name", toolCallsCount)
+				argumentsPath := fmt.Sprintf("choices.0.message.tool_calls.%d.function.arguments", toolCallsCount)
+
+				out, _ = sjson.SetBytes(out, idPath, block.Get("id").String())
+				out, _ = sjson.SetBytes(out, typePath, "function")
+				out, _ = sjson.SetBytes(out, namePath, block.Get("name").String())
+
+				arguments := "{}"
+				if input := block.Get("input"); input.Exists() && input.Raw != "" && input.Raw != "null" && gjson.Valid(input.Raw) {
+					arguments = input.Raw
+				}
+				out, _ = sjson.SetBytes(out, argumentsPath, arguments)
+				toolCallsCount++
+			}
+			return true
+		})
+	}
+
+	out, _ = sjson.SetBytes(out, "choices.0.message.content", strings.Join(contentParts, ""))
+	if len(reasoningParts) > 0 {
+		out, _ = sjson.SetBytes(out, "choices.0.message.reasoning", strings.Join(reasoningParts, ""))
+	}
+
+	stopReason := root.Get("stop_reason").String()
+	if stopReason != "" {
+		out, _ = sjson.SetBytes(out, "choices.0.finish_reason", mapAnthropicStopReasonToOpenAI(stopReason))
+	} else if toolCallsCount > 0 {
+		out, _ = sjson.SetBytes(out, "choices.0.finish_reason", "tool_calls")
+	}
+
+	if usage := root.Get("usage"); usage.Exists() {
+		promptTokens, completionTokens, totalTokens, cachedTokens := calculateClaudeUsageTokens(usage)
+		out, _ = sjson.SetBytes(out, "usage.prompt_tokens", promptTokens)
+		out, _ = sjson.SetBytes(out, "usage.completion_tokens", completionTokens)
+		out, _ = sjson.SetBytes(out, "usage.total_tokens", totalTokens)
+		out, _ = sjson.SetBytes(out, "usage.prompt_tokens_details.cached_tokens", cachedTokens)
 	}
 
 	return out

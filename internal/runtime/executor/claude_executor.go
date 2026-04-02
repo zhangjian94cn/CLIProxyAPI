@@ -14,6 +14,7 @@ import (
 	"io"
 	"net/http"
 	"net/textproto"
+	"net/url"
 	"strings"
 	"time"
 
@@ -111,11 +112,16 @@ func (e *ClaudeExecutor) Execute(ctx context.Context, auth *cliproxyauth.Auth, r
 	defer reporter.TrackFailure(ctx, &err)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("claude")
-	// Use streaming translation to preserve function calling, except for claude.
-	stream := from != to
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest
+	}
+	// Non-stream Execute should honor the client's explicit stream flag instead
+	// of forcing SSE whenever formats differ. Some Anthropic-compatible
+	// upstreams only support plain JSON for non-stream calls.
+	stream := gjson.GetBytes(req.Payload, "stream").Bool()
+	if !stream && len(originalPayloadSource) > 0 {
+		stream = gjson.GetBytes(originalPayloadSource, "stream").Bool()
 	}
 	originalPayload := originalPayloadSource
 	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayload, stream)
@@ -283,13 +289,14 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	defer reporter.TrackFailure(ctx, &err)
 	from := opts.SourceFormat
 	to := sdktranslator.FromString("claude")
+	upstreamStream := !shouldFallbackClaudeUpstreamStream(auth, baseURL)
 	originalPayloadSource := req.Payload
 	if len(opts.OriginalRequest) > 0 {
 		originalPayloadSource = opts.OriginalRequest
 	}
 	originalPayload := originalPayloadSource
-	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayload, true)
-	body := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, true)
+	originalTranslated := sdktranslator.TranslateRequest(from, to, baseModel, originalPayload, upstreamStream)
+	body := sdktranslator.TranslateRequest(from, to, baseModel, req.Payload, upstreamStream)
 	body, _ = sjson.SetBytes(body, "model", baseModel)
 
 	body, err = thinking.ApplyThinking(body, req.Model, from.String(), to.String(), e.Identifier())
@@ -336,7 +343,7 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 	if err != nil {
 		return nil, err
 	}
-	applyClaudeHeaders(httpReq, auth, apiKey, true, extraBetas, e.cfg)
+	applyClaudeHeaders(httpReq, auth, apiKey, upstreamStream, extraBetas, e.cfg)
 	var authID, authLabel, authType, authValue string
 	if auth != nil {
 		authID = auth.ID
@@ -395,6 +402,27 @@ func (e *ClaudeExecutor) ExecuteStream(ctx context.Context, auth *cliproxyauth.A
 			log.Errorf("response body close error: %v", errClose)
 		}
 		return nil, err
+	}
+	if !upstreamStream {
+		defer func() {
+			if errClose := decodedBody.Close(); errClose != nil {
+				log.Errorf("response body close error: %v", errClose)
+			}
+		}()
+		data, readErr := io.ReadAll(decodedBody)
+		if readErr != nil {
+			helps.RecordAPIResponseError(ctx, e.cfg, readErr)
+			return nil, readErr
+		}
+		helps.AppendAPIResponseChunk(ctx, e.cfg, data)
+		reporter.Publish(ctx, helps.ParseClaudeUsage(data))
+		if isClaudeOAuthToken(apiKey) && !auth.ToolPrefixDisabled() {
+			data = stripClaudeToolPrefixFromResponse(data, claudeToolPrefix)
+		}
+		return &cliproxyexecutor.StreamResult{
+			Headers: httpResp.Header.Clone(),
+			Chunks:  synthesizeClaudeNonStreamFallback(ctx, from, req.Model, opts.OriginalRequest, bodyForTranslation, data),
+		}, nil
 	}
 	out := make(chan cliproxyexecutor.StreamChunk)
 	go func() {
@@ -575,6 +603,153 @@ func (e *ClaudeExecutor) CountTokens(ctx context.Context, auth *cliproxyauth.Aut
 	count := gjson.GetBytes(data, "input_tokens").Int()
 	out := sdktranslator.TranslateTokenCount(ctx, to, from, count, data)
 	return cliproxyexecutor.Response{Payload: out, Headers: resp.Header.Clone()}, nil
+}
+
+func shouldFallbackClaudeUpstreamStream(auth *cliproxyauth.Auth, baseURL string) bool {
+	if auth != nil && auth.Attributes != nil {
+		if strings.EqualFold(strings.TrimSpace(auth.Attributes["disable_upstream_stream"]), "true") {
+			return true
+		}
+	}
+	parsed, err := url.Parse(strings.TrimSpace(baseURL))
+	if err != nil {
+		return false
+	}
+	return strings.EqualFold(parsed.Hostname(), "mydamoxing.cn")
+}
+
+func synthesizeClaudeNonStreamFallback(ctx context.Context, from sdktranslator.Format, model string, originalRequestRawJSON, requestRawJSON, rawJSON []byte) <-chan cliproxyexecutor.StreamChunk {
+	out := make(chan cliproxyexecutor.StreamChunk, 16)
+	go func() {
+		defer close(out)
+
+		var nonStreamParam any
+		openAINonStream := sdktranslator.TranslateNonStream(
+			ctx,
+			sdktranslator.FormatClaude,
+			sdktranslator.FormatOpenAI,
+			model,
+			originalRequestRawJSON,
+			requestRawJSON,
+			rawJSON,
+			&nonStreamParam,
+		)
+
+		openAIChunks := synthesizeOpenAIStreamFromNonStream(openAINonStream)
+		if from == sdktranslator.FormatOpenAI {
+			for _, chunk := range openAIChunks {
+				out <- cliproxyexecutor.StreamChunk{Payload: chunk}
+			}
+			return
+		}
+
+		var streamParam any
+		for _, chunk := range openAIChunks {
+			translated := sdktranslator.TranslateStream(
+				ctx,
+				sdktranslator.FormatOpenAI,
+				from,
+				model,
+				originalRequestRawJSON,
+				requestRawJSON,
+				chunk,
+				&streamParam,
+			)
+			for i := range translated {
+				out <- cliproxyexecutor.StreamChunk{Payload: translated[i]}
+			}
+		}
+
+		tail := sdktranslator.TranslateStream(
+			ctx,
+			sdktranslator.FormatOpenAI,
+			from,
+			model,
+			originalRequestRawJSON,
+			requestRawJSON,
+			[]byte("[DONE]"),
+			&streamParam,
+		)
+		for i := range tail {
+			out <- cliproxyexecutor.StreamChunk{Payload: tail[i]}
+		}
+	}()
+	return out
+}
+
+func synthesizeOpenAIStreamFromNonStream(rawJSON []byte) [][]byte {
+	root := gjson.ParseBytes(rawJSON)
+	if !root.Exists() || !root.Get("choices").Exists() || !root.Get("choices").IsArray() || len(root.Get("choices").Array()) == 0 {
+		return nil
+	}
+
+	choice := root.Get("choices.0")
+	makeChunk := func() []byte {
+		chunk := []byte(`{"id":"","object":"chat.completion.chunk","created":0,"model":"","choices":[{"index":0,"delta":{},"finish_reason":null}]}`)
+		if id := root.Get("id").String(); id != "" {
+			chunk, _ = sjson.SetBytes(chunk, "id", id)
+		}
+		if created := root.Get("created").Int(); created > 0 {
+			chunk, _ = sjson.SetBytes(chunk, "created", created)
+		}
+		if modelName := root.Get("model").String(); modelName != "" {
+			chunk, _ = sjson.SetBytes(chunk, "model", modelName)
+		}
+		return chunk
+	}
+
+	chunks := make([][]byte, 0, 4)
+
+	roleChunk := makeChunk()
+	roleChunk, _ = sjson.SetBytes(roleChunk, "choices.0.delta.role", "assistant")
+	chunks = append(chunks, roleChunk)
+
+	if reasoning := firstNonEmptyString(
+		choice.Get("message.reasoning").String(),
+		choice.Get("message.reasoning_content").String(),
+	); reasoning != "" {
+		reasoningChunk := makeChunk()
+		reasoningChunk, _ = sjson.SetBytes(reasoningChunk, "choices.0.delta.reasoning_content", reasoning)
+		chunks = append(chunks, reasoningChunk)
+	}
+
+	if content := choice.Get("message.content").String(); content != "" {
+		contentChunk := makeChunk()
+		contentChunk, _ = sjson.SetBytes(contentChunk, "choices.0.delta.content", content)
+		chunks = append(chunks, contentChunk)
+	}
+
+	if toolCalls := choice.Get("message.tool_calls"); toolCalls.Exists() && toolCalls.IsArray() {
+		for idx, toolCall := range toolCalls.Array() {
+			toolChunk := makeChunk()
+			toolChunk, _ = sjson.SetBytes(toolChunk, "choices.0.delta.tool_calls.0.index", idx)
+			toolChunk, _ = sjson.SetBytes(toolChunk, "choices.0.delta.tool_calls.0.id", toolCall.Get("id").String())
+			toolChunk, _ = sjson.SetBytes(toolChunk, "choices.0.delta.tool_calls.0.type", "function")
+			toolChunk, _ = sjson.SetBytes(toolChunk, "choices.0.delta.tool_calls.0.function.name", toolCall.Get("function.name").String())
+			toolChunk, _ = sjson.SetBytes(toolChunk, "choices.0.delta.tool_calls.0.function.arguments", toolCall.Get("function.arguments").String())
+			chunks = append(chunks, toolChunk)
+		}
+	}
+
+	finalChunk := makeChunk()
+	if finishReason := choice.Get("finish_reason").String(); finishReason != "" {
+		finalChunk, _ = sjson.SetBytes(finalChunk, "choices.0.finish_reason", finishReason)
+	}
+	if usage := root.Get("usage"); usage.Exists() && usage.Raw != "" {
+		finalChunk, _ = sjson.SetRawBytes(finalChunk, "usage", []byte(usage.Raw))
+	}
+	chunks = append(chunks, finalChunk)
+
+	return chunks
+}
+
+func firstNonEmptyString(values ...string) string {
+	for _, value := range values {
+		if trimmed := strings.TrimSpace(value); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (e *ClaudeExecutor) Refresh(ctx context.Context, auth *cliproxyauth.Auth) (*cliproxyauth.Auth, error) {

@@ -23,6 +23,7 @@ import (
 	cliproxyauth "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/auth"
 	cliproxyexecutor "github.com/router-for-me/CLIProxyAPI/v6/sdk/cliproxy/executor"
 	sdktranslator "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator"
+	_ "github.com/router-for-me/CLIProxyAPI/v6/sdk/translator/builtin"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
 )
@@ -1638,6 +1639,64 @@ func TestClaudeExecutor_ExecuteStream_AcceptEncodingOverrideCannotBypassIdentity
 	}
 }
 
+func TestClaudeExecutor_ExecuteStream_FallsBackToNonStreamingUpstreamWhenConfigured(t *testing.T) {
+	var seenBody []byte
+	var gotAccept string
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotAccept = r.Header.Get("Accept")
+		body, _ := io.ReadAll(r.Body)
+		seenBody = bytes.Clone(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","model":"glm-5","role":"assistant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer server.Close()
+
+	executor := NewClaudeExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"api_key":                 "key-123",
+		"base_url":                server.URL,
+		"disable_upstream_stream": "true",
+	}}
+	payload := []byte(`{"messages":[{"role":"user","content":"hi"}],"max_tokens":16,"stream":true}`)
+
+	result, err := executor.ExecuteStream(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "glm-5",
+		Payload: payload,
+	}, cliproxyexecutor.Options{
+		SourceFormat: sdktranslator.FromString("openai"),
+	})
+	if err != nil {
+		t.Fatalf("ExecuteStream error: %v", err)
+	}
+
+	var chunks [][]byte
+	for chunk := range result.Chunks {
+		if chunk.Err != nil {
+			t.Fatalf("unexpected chunk error: %v", chunk.Err)
+		}
+		chunks = append(chunks, bytes.Clone(chunk.Payload))
+	}
+
+	if gotAccept != "application/json" {
+		t.Fatalf("Accept = %q, want %q", gotAccept, "application/json")
+	}
+	if len(seenBody) == 0 {
+		t.Fatal("expected request body to be captured")
+	}
+	if gjson.GetBytes(seenBody, "stream").Bool() {
+		t.Fatalf("fallback request unexpectedly sent stream=true upstream: %s", string(seenBody))
+	}
+	if len(chunks) < 2 {
+		t.Fatalf("expected synthesized stream chunks, got %d", len(chunks))
+	}
+	if got := gjson.GetBytes(chunks[1], "choices.0.delta.content").String(); got != "OK" {
+		t.Fatalf("content delta = %q, want %q", got, "OK")
+	}
+	if got := gjson.GetBytes(chunks[len(chunks)-1], "choices.0.finish_reason").String(); got != "stop" {
+		t.Fatalf("finish_reason = %q, want %q", got, "stop")
+	}
+}
+
 // Test case 1: String system prompt is preserved and converted to a content block
 func TestCheckSystemInstructionsWithMode_StringSystemPreserved(t *testing.T) {
 	payload := []byte(`{"system":"You are a helpful assistant.","messages":[{"role":"user","content":"hi"}]}`)
@@ -1756,6 +1815,41 @@ func TestClaudeExecutor_ExperimentalCCHSigningDisabledByDefaultKeepsLegacyHeader
 	}
 	if strings.Contains(billingHeader, "cch=00000;") {
 		t.Fatalf("legacy mode should not forward cch placeholder, got %q", billingHeader)
+	}
+}
+
+func TestClaudeExecutor_Execute_OpenAIRequestDoesNotForceUpstreamStream(t *testing.T) {
+	var seenBody []byte
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		seenBody = bytes.Clone(body)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"id":"msg_1","type":"message","model":"glm-5","role":"assistant","content":[{"type":"text","text":"OK"}],"usage":{"input_tokens":1,"output_tokens":1}}`))
+	}))
+	defer server.Close()
+
+	executor := NewClaudeExecutor(&config.Config{})
+	auth := &cliproxyauth.Auth{Attributes: map[string]string{
+		"api_key":  "key-123",
+		"base_url": server.URL,
+	}}
+	payload := []byte(`{"messages":[{"role":"user","content":"hi"}],"max_tokens":16}`)
+
+	resp, err := executor.Execute(context.Background(), auth, cliproxyexecutor.Request{
+		Model:   "glm-5",
+		Payload: payload,
+	}, cliproxyexecutor.Options{SourceFormat: sdktranslator.FromString("openai")})
+	if err != nil {
+		t.Fatalf("Execute() error = %v", err)
+	}
+	if got := gjson.GetBytes(resp.Payload, "choices.0.message.content").String(); got != "OK" {
+		t.Fatalf("translated content = %q, want %q", got, "OK")
+	}
+	if len(seenBody) == 0 {
+		t.Fatal("expected request body to be captured")
+	}
+	if gjson.GetBytes(seenBody, "stream").Bool() {
+		t.Fatalf("translated upstream request unexpectedly forced stream=true: %s", string(seenBody))
 	}
 }
 

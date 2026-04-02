@@ -2,6 +2,7 @@ package helps
 
 import (
 	"context"
+	"crypto/tls"
 	"net/http"
 	"strings"
 	"time"
@@ -31,6 +32,11 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 		httpClient.Timeout = timeout
 	}
 
+	insecureSkipVerify := false
+	if auth != nil && auth.Attributes != nil {
+		insecureSkipVerify = strings.EqualFold(strings.TrimSpace(auth.Attributes["insecure_skip_verify"]), "true")
+	}
+
 	// Priority 1: Use auth.ProxyURL if configured
 	var proxyURL string
 	if auth != nil {
@@ -46,6 +52,9 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 	if proxyURL != "" {
 		transport := buildProxyTransport(proxyURL)
 		if transport != nil {
+			if insecureSkipVerify {
+				transport.TLSClientConfig = cloneTLSConfigWithInsecureSkipVerify(transport.TLSClientConfig)
+			}
 			httpClient.Transport = transport
 			return httpClient
 		}
@@ -55,10 +64,36 @@ func NewProxyAwareHTTPClient(ctx context.Context, cfg *config.Config, auth *clip
 
 	// Priority 3: Use RoundTripper from context (typically from RoundTripperFor)
 	if rt, ok := ctx.Value("cliproxy.roundtripper").(http.RoundTripper); ok && rt != nil {
+		if insecureSkipVerify {
+			if transport, ok := rt.(*http.Transport); ok {
+				clone := transport.Clone()
+				clone.TLSClientConfig = cloneTLSConfigWithInsecureSkipVerify(clone.TLSClientConfig)
+				httpClient.Transport = clone
+				return httpClient
+			}
+		}
 		httpClient.Transport = rt
+		return httpClient
+	}
+
+	if insecureSkipVerify {
+		if transport, ok := http.DefaultTransport.(*http.Transport); ok {
+			clone := transport.Clone()
+			clone.TLSClientConfig = cloneTLSConfigWithInsecureSkipVerify(clone.TLSClientConfig)
+			httpClient.Transport = clone
+		}
 	}
 
 	return httpClient
+}
+
+func cloneTLSConfigWithInsecureSkipVerify(cfg *tls.Config) *tls.Config {
+	if cfg == nil {
+		return &tls.Config{InsecureSkipVerify: true}
+	}
+	clone := cfg.Clone()
+	clone.InsecureSkipVerify = true
+	return clone
 }
 
 // buildProxyTransport creates an HTTP transport configured for the given proxy URL.
