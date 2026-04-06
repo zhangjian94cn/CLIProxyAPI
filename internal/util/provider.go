@@ -9,6 +9,7 @@ import (
 
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/config"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/sessionmodel"
 	log "github.com/sirupsen/logrus"
 )
 
@@ -82,6 +83,28 @@ func ResolveAutoModel(modelName string) string {
 
 	log.Infof("Resolved 'auto' model to: %s", firstModel)
 	return firstModel
+}
+
+// ResolveSessionModel checks the session model store for a session-level model override.
+// If a mapping exists for the given sessionID, it returns the mapped model.
+// Otherwise it returns the original modelName unchanged.
+//
+// Parameters:
+//   - modelName: The model name from the request body
+//   - sessionID: The X-Claude-Code-Session-Id header value
+//
+// Returns:
+//   - string: The resolved model name (mapped or original)
+func ResolveSessionModel(modelName, sessionID string) string {
+	if sessionID == "" {
+		return modelName
+	}
+	store := sessionmodel.GetGlobalStore()
+	if mapped, ok := store.Get(sessionID); ok {
+		log.Infof("Session model override: session=%s model=%s→%s", sessionID, modelName, mapped)
+		return mapped
+	}
+	return modelName
 }
 
 // IsOpenAICompatibilityAlias checks if the given model name is an alias

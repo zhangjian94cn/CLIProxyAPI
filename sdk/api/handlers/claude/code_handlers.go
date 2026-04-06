@@ -19,9 +19,12 @@ import (
 	. "github.com/router-for-me/CLIProxyAPI/v6/internal/constant"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/interfaces"
 	"github.com/router-for-me/CLIProxyAPI/v6/internal/registry"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/sessionmodel"
+	"github.com/router-for-me/CLIProxyAPI/v6/internal/util"
 	"github.com/router-for-me/CLIProxyAPI/v6/sdk/api/handlers"
 	log "github.com/sirupsen/logrus"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 // ClaudeCodeAPIHandler contains the handlers for Claude API endpoints.
@@ -56,6 +59,33 @@ func (h *ClaudeCodeAPIHandler) Models() []map[string]any {
 	return modelRegistry.GetAvailableModels("claude")
 }
 
+// resolveSessionModelOverride checks the X-Claude-Code-Session-Id header and applies
+// session-level model routing. It also records the session as last-seen for the
+// /current discovery endpoint.
+// Returns the (potentially modified) rawJSON with the resolved model name.
+func resolveSessionModelOverride(c *gin.Context, rawJSON []byte) []byte {
+	sessionID := c.GetHeader("X-Claude-Code-Session-Id")
+	if sessionID == "" {
+		return rawJSON
+	}
+
+	// Record this session as the most recently active one.
+	sessionmodel.GetGlobalStore().RecordLastSeen(sessionID)
+
+	originalModel := gjson.GetBytes(rawJSON, "model").String()
+	resolvedModel := util.ResolveSessionModel(originalModel, sessionID)
+	if resolvedModel == originalModel {
+		return rawJSON
+	}
+
+	rewritten, err := sjson.SetBytes(rawJSON, "model", resolvedModel)
+	if err != nil {
+		log.Warnf("sessionmodel: failed to rewrite model in request body: %v", err)
+		return rawJSON
+	}
+	return rewritten
+}
+
 // ClaudeMessages handles Claude-compatible streaming chat completions.
 // This function implements a sophisticated client rotation and quota management system
 // to ensure high availability and optimal resource utilization across multiple backend clients.
@@ -75,6 +105,9 @@ func (h *ClaudeCodeAPIHandler) ClaudeMessages(c *gin.Context) {
 		})
 		return
 	}
+
+	// Apply session-level model override before dispatching.
+	rawJSON = resolveSessionModelOverride(c, rawJSON)
 
 	// Check if the client requested a streaming response.
 	streamResult := gjson.GetBytes(rawJSON, "stream")
@@ -104,6 +137,9 @@ func (h *ClaudeCodeAPIHandler) ClaudeCountTokens(c *gin.Context) {
 		})
 		return
 	}
+
+	// Apply session-level model override.
+	rawJSON = resolveSessionModelOverride(c, rawJSON)
 
 	c.Header("Content-Type", "application/json")
 
